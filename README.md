@@ -167,9 +167,11 @@ printf '{\n  "knowledge_dir": "%s"\n}\n' "$HOME/0-KNOWLEDGE" > ~/.config/memo/co
 $ memo knowledge wake ppc ai-search
 Knowledge: ~/0-KNOWLEDGE
 22 sources, 4 ideas, 2 in inbox. Field: ppc, ai-search — 13 source(s) match.
+Fresh (new): 0
 Ready to use (read): 13
+- ondrej-aust--drtiva-vetsina-citaci-ai-miri-mimo-weby-znacek-pro-pr-zustav--2026-11-24 (2026-11-25) [cz, marketing, ai-search, brand]
+- mateusz-makosiewicz--ai-sentiment-analysis-for-brands-how-to-track-and-improve-wh--2026-11-25 (2026-11-25) [ai-search, brand, seo]
 - kevin-indig--denominaitor--2026-11-23 (2026-11-25) [ai-search, brand, measurement]
-- ondrej-aust--drtiva-vetsina-citaci-ai-miri-mimo-weby-znacek-pro-pr-zustav--2026-11-24 (2026-11-25) [cz, marketing, ai-search]
 Routers: topics/ppc.md, topics/ai-search.md
 You are briefed.
 ```

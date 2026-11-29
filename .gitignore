@@ -1,0 +1,12 @@
+.DS_Store
+.trash/
+
+# Obsidian keeps per-device UI state; the vault itself is the markdown.
+.obsidian/workspace*.json
+.obsidian/cache
+.obsidian/plugins/*/data.json
+
+# Derived index (memo knowledge index) — rebuild it, never commit it.
+.knowledge/
+
+*.tmp

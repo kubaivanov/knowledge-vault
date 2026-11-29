@@ -1,0 +1,92 @@
+# Views over the vault. Open this file in Obsidian, or embed a single view:
+#   ![[vault.base#Unprocessed]]
+filters:
+  and:
+    - 'type != "topic"'
+
+formulas:
+  age_days: 'if(captured, (today() - date(captured)).days, "")'
+  has_output: 'if(outputs, "yes", "no")'
+
+properties:
+  note.status:
+    displayName: Status
+  note.medium:
+    displayName: Medium
+  note.stage:
+    displayName: Stage
+  formula.age_days:
+    displayName: "Age (days)"
+  formula.has_output:
+    displayName: Output
+
+views:
+  # The 7-day clock. Anything here is a decision you owe yourself.
+  - type: table
+    name: Unprocessed
+    filters:
+      and:
+        - 'type == "source"'
+        - 'status == "new"'
+    sort:
+      - property: captured
+        direction: ASC
+    order:
+      - file.name
+      - topics
+      - formula.age_days
+      - file.mtime
+
+  # What the field knows, newest first.
+  - type: table
+    name: Read
+    filters:
+      and:
+        - 'type == "source"'
+        - 'status == "read"'
+    sort:
+      - property: captured
+        direction: DESC
+    order:
+      - file.name
+      - author
+      - topics
+      - formula.has_output
+      - captured
+
+  # Cards that produced nothing. Legitimate — but you want to see the shape of it.
+  - type: table
+    name: No output yet
+    filters:
+      and:
+        - 'type == "source"'
+        - 'status == "read"'
+        - not:
+            - 'outputs'
+    sort:
+      - property: captured
+        direction: ASC
+    order:
+      - file.name
+      - topics
+      - formula.age_days
+
+  # The half of the pipeline that usually stalls.
+  - type: table
+    name: Ideas
+    groupBy:
+      property: note.stage
+      direction: ASC
+    groupOrder:
+      - seed
+      - shaped
+      - drafted
+      - published
+    sort:
+      - property: captured
+        direction: DESC
+    order:
+      - file.name
+      - topics
+      - confidence
+      - formula.age_days

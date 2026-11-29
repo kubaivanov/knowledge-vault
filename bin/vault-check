@@ -1,0 +1,476 @@
+#!/usr/bin/env python3
+"""vault-check — lint a knowledge vault against SCHEMA.md.
+
+    bin/vault-check            # check the vault this script lives in
+    bin/vault-check <dir>      # check another vault
+
+Exit code 1 when the vault breaks the schema, 0 otherwise. Warnings never fail.
+Standard library only, same as the rest of the setup: no dependencies to install
+and nothing to keep in sync.
+"""
+
+import datetime
+import os
+import re
+import sys
+from collections import Counter, defaultdict
+
+SKIP_DIRS = {"templates", "views", "bin", ".obsidian", ".trash", ".git", "attachments"}
+
+MEDIA = {"article", "video", "podcast", "book", "other"}
+STATUSES = {"new", "read", "used"}
+STAGES = {"seed", "shaped", "drafted", "published"}
+CONFIDENCE = {"low", "medium", "high"}
+
+SOURCE_FIELDS = ["type", "medium", "title", "summary", "author", "published",
+                 "captured", "status", "topics"]
+IDEA_FIELDS = ["type", "title", "stage", "captured", "topics"]
+TOPIC_FIELDS = ["type", "title", "topics"]
+
+KNOWN = {
+    "source": set(SOURCE_FIELDS) | {"url", "aliases", "outputs", "transcript"},
+    "idea": set(IDEA_FIELDS) | {"sources", "outputs", "confidence"},
+    "topic": set(TOPIC_FIELDS) | {"aliases", "captured"},
+}
+
+SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+WIKILINK = re.compile(r"^\[\[([^\[\]]+)\]\]$")
+
+INBOX_DAYS = 7
+STALE_DAYS = 30
+ROUTER_DAYS = 90
+
+
+# --- frontmatter -------------------------------------------------------------
+
+def split_frontmatter(text):
+    """Return (lines, body) for a note with a frontmatter block, else (None, text)."""
+    if not text.startswith("---"):
+        return None, text
+    lines = text.splitlines()
+    if lines[0].strip() != "---":
+        return None, text
+    for i in range(1, len(lines)):
+        if lines[i].strip() in ("---", "..."):
+            return lines[1:i], "\n".join(lines[i + 1:])
+    return None, text
+
+
+def split_inline(value):
+    """Split a YAML inline list on commas that are outside quotes."""
+    parts, buf, quote = [], [], None
+    for ch in value:
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+            buf.append(ch)
+        elif ch == ",":
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+    return [p.strip() for p in parts if p.strip()]
+
+
+def unquote(value):
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+
+
+def parse_meta(lines):
+    """Parse the flat YAML subset this vault uses: scalars, inline lists, block lists."""
+    meta, key = {}, None
+    for raw in lines:
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        stripped = raw.strip()
+        if raw[:1] in (" ", "\t") and stripped.startswith("- ") and key:
+            if not isinstance(meta.get(key), list):
+                meta[key] = []
+            meta[key].append(unquote(stripped[2:]))
+            continue
+        if ":" not in raw:
+            continue
+        k, v = raw.split(":", 1)
+        key, v = k.strip(), v.strip()
+        if v == "":
+            meta[key] = ""
+        elif v.startswith("[") and v.endswith("]"):
+            meta[key] = [unquote(p) for p in split_inline(v[1:-1])]
+        else:
+            meta[key] = unquote(v)
+    return meta
+
+
+def as_list(meta, key):
+    value = meta.get(key, "")
+    if isinstance(value, list):
+        return value
+    if value == "":
+        return []
+    return [value]
+
+
+def as_text(meta, key):
+    value = meta.get(key, "")
+    return value if isinstance(value, str) else ""
+
+
+# --- checks ------------------------------------------------------------------
+
+class Report:
+    def __init__(self):
+        self.errors = []
+        self.warnings = []
+
+    def error(self, path, message):
+        self.errors.append((path, message))
+
+    def warn(self, path, message):
+        self.warnings.append((path, message))
+
+
+def is_date(value):
+    if not DATE.match(value):
+        return False
+    try:
+        datetime.date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def local_name(path, root):
+    return os.path.relpath(path, root)
+
+
+def check_dates(report, rel, meta, fields):
+    for field in fields:
+        value = as_text(meta, field)
+        if value and not is_date(value):
+            report.error(rel, "%s: '%s' is not a YYYY-MM-DD date" % (field, value))
+
+
+def check_topics(report, rel, meta, routers):
+    topics = as_list(meta, "topics")
+    if not topics:
+        report.error(rel, "topics: at least one router link is required")
+        return
+    for value in topics:
+        match = WIKILINK.match(value)
+        if not match:
+            report.error(rel, "topics: %r must be a quoted wikilink like \"[[ppc]]\"" % value)
+            continue
+        slug = match.group(1)
+        if not SLUG.match(slug):
+            report.error(rel, "topics: %r is not a lowercase slug" % slug)
+        elif slug not in routers:
+            report.error(rel, "topics: %r has no router in topics/%s.md" % (slug, slug))
+
+
+def check_source(report, rel, meta, routers):
+    for field in SOURCE_FIELDS:
+        if field == "summary":
+            continue
+        if not as_text(meta, field) and not as_list(meta, field):
+            report.error(rel, "missing required field: %s" % field)
+
+    medium = as_text(meta, "medium")
+    if medium and medium not in MEDIA:
+        report.error(rel, "medium: %r is not one of %s" % (medium, ", ".join(sorted(MEDIA))))
+
+    status = as_text(meta, "status")
+    if status and status not in STATUSES:
+        report.error(rel, "status: %r is not one of %s" % (status, ", ".join(sorted(STATUSES))))
+
+    summary = as_text(meta, "summary")
+    if status in ("read", "used") and not summary:
+        report.error(rel, "summary: a processed card needs its one-sentence summary")
+
+    outputs = as_list(meta, "outputs")
+    if status == "used" and not outputs:
+        report.error(rel, "status: used requires outputs: the evidence of use")
+
+    if medium != "book" and medium != "other" and not as_text(meta, "url"):
+        report.error(rel, "url: required unless medium is book or other")
+
+    check_dates(report, rel, meta, ["published", "captured"])
+    check_topics(report, rel, meta, routers)
+
+    stem = os.path.splitext(os.path.basename(rel))[0]
+    parts = stem.split("--")
+    if (len(parts) != 3 or not is_date(parts[2])
+            or not SLUG.match(parts[0]) or not SLUG.match(parts[1])):
+        report.error(rel, "filename must be <author>--<slug>--<YYYY-MM-DD>.md, "
+                          "lowercase ASCII")
+
+
+def check_idea(report, rel, meta, routers, stems):
+    for field in IDEA_FIELDS:
+        if not as_text(meta, field) and not as_list(meta, field):
+            report.error(rel, "missing required field: %s" % field)
+
+    for value in as_list(meta, "sources"):
+        match = WIKILINK.match(value)
+        if not match:
+            report.error(rel, "sources: %r must be a quoted wikilink" % value)
+        elif match.group(1) not in stems:
+            report.warn(rel, "sources: %r does not resolve to a note in this vault"
+                        % match.group(1))
+
+    stage = as_text(meta, "stage")
+    if stage and stage not in STAGES:
+        report.error(rel, "stage: %r is not one of %s" % (stage, ", ".join(sorted(STAGES))))
+
+    confidence = as_text(meta, "confidence")
+    if confidence and confidence not in CONFIDENCE:
+        report.error(rel, "confidence: %r is not one of %s"
+                     % (confidence, ", ".join(sorted(CONFIDENCE))))
+
+    if as_text(meta, "status"):
+        report.error(rel, "an idea carries stage, not status")
+
+    check_dates(report, rel, meta, ["captured"])
+    check_topics(report, rel, meta, routers)
+
+    stem = os.path.splitext(os.path.basename(rel))[0]
+    if not SLUG.match(stem):
+        report.error(rel, "filename must be a lowercase slug: <slug>.md")
+
+
+def check_topic(report, rel, meta, routers):
+    for field in TOPIC_FIELDS:
+        if not as_text(meta, field) and not as_list(meta, field):
+            report.error(rel, "missing required field: %s" % field)
+
+    stem = os.path.splitext(os.path.basename(rel))[0]
+    topics = as_list(meta, "topics")
+    if len(topics) != 1:
+        report.error(rel, "topics: a router points at exactly its own slug")
+    elif WIKILINK.match(topics[0]) and WIKILINK.match(topics[0]).group(1) != stem:
+        report.error(rel, "topics: %r must match the filename, [[%s]]"
+                     % (topics[0], stem))
+    if not SLUG.match(stem):
+        report.error(rel, "filename must be a lowercase slug: <slug>.md")
+    check_dates(report, rel, meta, ["captured"])
+
+
+def check(root):
+    report = Report()
+    today = datetime.date.today()
+
+    routers = set()
+    topics_dir = os.path.join(root, "topics")
+    if os.path.isdir(topics_dir):
+        for name in os.listdir(topics_dir):
+            if name.endswith(".md") and name != "README.md":
+                routers.add(os.path.splitext(name)[0])
+
+    cards = []          # (rel, meta, type)
+    urls = defaultdict(list)
+    topic_use = Counter()
+    files_by_type = {"source": 0, "idea": 0, "topic": 0}
+
+    stems = set()
+    for current, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for name in files:
+            if name.endswith(".md"):
+                stems.add(os.path.splitext(name)[0])
+
+    for current, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        for name in sorted(files):
+            if not name.endswith(".md"):
+                continue
+            path = os.path.join(current, name)
+            rel = local_name(path, root)
+            folder = rel.split(os.sep)[0]
+            if folder == "inbox":
+                continue
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    text = handle.read()
+            except OSError as exc:
+                report.error(rel, "cannot be read: %s" % exc)
+                continue
+
+            head, _body = split_frontmatter(text)
+            if head is None:
+                if folder in ("sources", "ideas", "topics"):
+                    report.error(rel, "no frontmatter block")
+                continue
+
+            meta = parse_meta(head)
+            kind = as_text(meta, "type")
+            if not kind:
+                report.error(rel, "missing required field: type")
+                continue
+            if kind not in KNOWN:
+                report.error(rel, "type: %r is not one of %s" % (kind, ", ".join(sorted(KNOWN))))
+                continue
+
+            if folder in ("sources", "ideas", "topics") and folder != kind + "s":
+                report.error(rel, "type: %r does not belong in %s/" % (kind, folder))
+
+            unknown = sorted(set(meta) - KNOWN[kind])
+            if unknown:
+                report.warn(rel, "unknown property: %s (does anything read it?)"
+                            % ", ".join(unknown))
+
+            if kind == "source":
+                check_source(report, rel, meta, routers)
+                url = as_text(meta, "url")
+                if url:
+                    urls[url].append(rel)
+            elif kind == "idea":
+                check_idea(report, rel, meta, routers, stems)
+            else:
+                check_topic(report, rel, meta, routers)
+
+            files_by_type[kind] += 1
+            for value in as_list(meta, "topics"):
+                match = WIKILINK.match(value)
+                if match:
+                    topic_use[match.group(1)] += 1
+            cards.append((rel, meta, kind))
+
+    for url, paths in sorted(urls.items()):
+        if len(paths) > 1:
+            report.error(", ".join(paths), "duplicate url: %s" % url)
+
+    for slug in sorted(routers):
+        if topic_use[slug] == 0:
+            report.warn("topics/%s.md" % slug,
+                        "router with no cards (delete it if nothing lands within %d days)"
+                        % ROUTER_DAYS)
+
+    inbox = []
+    inbox_dir = os.path.join(root, "inbox")
+    if os.path.isdir(inbox_dir):
+        for name in sorted(os.listdir(inbox_dir)):
+            if name.startswith(".") or not name.endswith(".md"):
+                continue
+            path = os.path.join(inbox_dir, name)
+            head, _ = split_frontmatter(open(path, encoding="utf-8").read()) or (None, "")
+            when = None
+            if head is not None:
+                captured = as_text(parse_meta(head), "captured")
+                if is_date(captured):
+                    when = datetime.date.fromisoformat(captured)
+            if when is None:
+                match = re.search(r"(\d{4}-\d{2}-\d{2})", name)
+                if match:
+                    when = datetime.date.fromisoformat(match.group(1))
+            if when is None:
+                when = datetime.date.fromtimestamp(os.path.getmtime(path))
+            inbox.append((name, (today - when).days))
+
+    for name, age in inbox:
+        if age > INBOX_DAYS:
+            report.warn("inbox/" + name,
+                        "waiting %d days — decide: card in sources/, or delete" % age)
+
+    for rel, meta, kind in cards:
+        if kind != "source":
+            continue
+        if as_text(meta, "status") != "read" or as_list(meta, "outputs"):
+            continue
+        captured = as_text(meta, "captured")
+        if is_date(captured):
+            age = (today - datetime.date.fromisoformat(captured)).days
+            if age > STALE_DAYS:
+                report.warn(rel, "read %d days ago, no output — mine it for an idea or let it go"
+                            % age)
+
+    return report, cards, inbox, topic_use, routers
+
+
+# --- output ------------------------------------------------------------------
+
+def bar(char="─", width=62):
+    print(char * width)
+
+
+def main(argv):
+    root = argv[1] if len(argv) > 1 else os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__)))
+    if not os.path.isdir(root):
+        print("vault-check: not a directory: %s" % root)
+        return 2
+
+    report, cards, inbox, topic_use, routers = check(root)
+
+    print("Vault: %s" % os.path.abspath(root))
+    bar()
+
+    for title, items in (("Errors", report.errors), ("Warnings", report.warnings)):
+        if not items:
+            continue
+        grouped = defaultdict(list)
+        for path, message in items:
+            grouped[path].append(message)
+        print("%s (%d)" % (title, len(items)))
+        for path, messages in grouped.items():
+            print("  %s" % path)
+            for message in messages:
+                print("    %s" % message)
+        print()
+
+    if not report.errors and not report.warnings:
+        print("Schema: clean.")
+        print()
+
+    sources = [(rel, meta) for rel, meta, kind in cards if kind == "source"]
+    ideas = [(rel, meta) for rel, meta, kind in cards if kind == "idea"]
+    status_counts = Counter(as_text(meta, "status") for _, meta in sources)
+    stage_counts = Counter(as_text(meta, "stage") for _, meta in ideas)
+    with_output = sum(1 for _, meta in sources if as_list(meta, "outputs"))
+    empty_routers = sum(1 for slug in routers if topic_use[slug] == 0)
+
+    print("Pipeline")
+    print("  sources  %3d   new %d, read %d, used %d"
+          % (len(sources), status_counts["new"], status_counts["read"],
+             status_counts["used"]))
+    print("  ideas    %3d   %s" % (len(ideas), ", ".join(
+        "%s %d" % (stage, stage_counts[stage]) for stage in
+        ["seed", "shaped", "drafted", "published"] if stage_counts[stage]) or "none yet"))
+    print("  inbox    %3d   %s" % (len(inbox),
+          "oldest %d days" % max(age for _, age in inbox) if inbox else "empty"))
+    print("  topics   %3d   %d empty" % (len(routers), empty_routers))
+    print("  output   %3d of %d cards name what they produced"
+          % (with_output, len(sources)))
+    print()
+
+    next_steps = []
+    if status_counts["new"]:
+        next_steps.append("process %d new card(s): summary, topics, or delete"
+                          % status_counts["new"])
+    if inbox and max(age for _, age in inbox) > INBOX_DAYS:
+        next_steps.append("clear inbox: %d note(s), oldest %d days"
+                          % (len(inbox), max(age for _, age in inbox)))
+    if sources and not ideas:
+        next_steps.append("the pipeline stalls at sources/: turn one card into an idea")
+    if empty_routers:
+        next_steps.append("review %d empty router(s)" % empty_routers)
+    if report.errors:
+        next_steps.append("fix %d schema error(s) above" % len(report.errors))
+
+    if next_steps:
+        print("Next")
+        for step in next_steps:
+            print("  - %s" % step)
+        print()
+
+    return 1 if report.errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

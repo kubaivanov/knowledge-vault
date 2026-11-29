@@ -118,7 +118,8 @@ vault you never visit is a folder.
 | `bin/vault-check` | the linter, Python 3, no dependencies | a service or a daemon |
 
 `topics/` is deliberately not `sources/ai-search/`. Nobody browses a third level of
-folders; sorting is done by the `topics` property and the views, never by nesting.
+folders; sorting is done by the `topics` property and the views, never by nesting — the
+argument for that is kepano's, [credited below](#credits).
 
 ## For agents
 
@@ -181,6 +182,20 @@ no output, notes sitting in the inbox for more than 7 days.
 
 Python 3.9+ standard library only — the same constraint as the rest of the setup, so
 there is nothing to install and nothing to keep in sync.
+
+## Credits
+
+The flat-folder principle — few folders, no nested subfolders for organisation, links and
+properties doing the sorting, `YYYY-MM-DD` dates everywhere, Bases as the way to look at
+a category — comes from **Steph Ango (kepano)**, Obsidian's CEO, in
+[How I use Obsidian](https://stephango.com/vault) and his
+[vault template](https://github.com/kepano/kepano-obsidian). That write-up is the reason
+this vault is a folder of files instead of an app, and why there is no `sources/ai-search/`
+anywhere in it.
+
+What this repo does on top of it: folders split by *type* rather than everything sitting in
+the root, frontmatter written down as a contract (`SCHEMA.md`), and a checker that enforces
+it — because what kept failing in practice was not the note-taking, it was the upkeep.
 
 ## License
 
